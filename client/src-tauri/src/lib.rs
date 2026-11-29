@@ -22,16 +22,24 @@ use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_opener::OpenerExt;
 
 mod codex;
+mod common;
+mod gemini;
+mod hermes;
+mod jsonc;
+mod openclaw;
+mod opencode;
+mod platforms;
+mod yamlcfg;
 
-/// The files the client shares with the plugin, and Codex's two; no other name in the folder is read or written.
-const FILES: [&str; 6] = [
-    "library.json",
-    "claude-code-skills.json",
-    "next-session.json",
-    "client.json",
-    "codex-skills.json",
-    "codex.json",
-];
+/// The files the client shares with the plugin.
+const SHARED_FILES: [&str; 4] = ["library.json", "claude-code-skills.json", "next-session.json", "client.json"];
+
+/// Whether `name` is one of the data folder's files: those shared with the plugin, and each other
+/// platform's two (`<id>.json`, `<id>-skills.json`). No other name in the folder is read or written.
+fn is_data_file(name: &str) -> bool {
+    SHARED_FILES.contains(&name)
+        || platforms::IDS.iter().any(|id| name.strip_prefix(id).is_some_and(|rest| rest == ".json" || rest == "-skills.json"))
+}
 
 /// What the login item starts the app with: it waits in the tray, its window hidden.
 const MINIMIZED: &str = "--minimized";
@@ -88,7 +96,7 @@ fn shared_dir() -> Option<PathBuf> {
 }
 
 fn file_path(name: &str) -> Result<PathBuf, String> {
-    if !FILES.contains(&name) {
+    if !is_data_file(name) {
         return Err(format!("not a data file: {name}"));
     }
     shared_dir().map(|dir| dir.join(name)).ok_or_else(|| "no home folder".to_string())
@@ -154,31 +162,31 @@ fn open_data_dir(app: AppHandle) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// Where Codex is and where its settings are; null where Codex isn't installed.
+/// Where a platform (Codex, Hermes, ...) is and where its settings are; null where it isn't installed.
 #[tauri::command]
-async fn codex_info() -> Option<serde_json::Value> {
-    tauri::async_runtime::spawn_blocking(codex::info).await.ok().flatten()
+async fn platform_info(platform: String) -> Option<serde_json::Value> {
+    tauri::async_runtime::spawn_blocking(move || platforms::info(&platform)).await.ok().flatten()
 }
 
-/// Every skill Codex has, as Codex itself lists them.
+/// Every skill a platform has, as the platform lists them.
 #[tauri::command]
-async fn codex_skills() -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(codex::skills).await.map_err(|error| error.to_string())?
+async fn platform_skills(platform: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || platforms::skills(&platform)).await.map_err(|error| error.to_string())?
 }
 
-/// Switches off `names` for new Codex sessions (the Agent `agent`; null for every skill).
+/// Switches off `names` for a platform's new sessions (the Agent `agent`; null for every skill).
 #[tauri::command]
-async fn codex_apply(agent: Option<String>, names: Vec<String>) -> Result<serde_json::Value, String> {
+async fn platform_apply(platform: String, agent: Option<String>, names: Vec<String>) -> Result<serde_json::Value, String> {
     let dir = shared_dir().ok_or("no home folder")?;
-    tauri::async_runtime::spawn_blocking(move || codex::apply(&dir, agent, names))
+    tauri::async_runtime::spawn_blocking(move || platforms::apply(&platform, &dir, agent, names))
         .await
         .map_err(|error| error.to_string())?
 }
 
-/// Opens Codex's folder, where its config.toml is, in Explorer.
+/// Opens the folder a platform's settings are in, in Explorer.
 #[tauri::command]
-fn open_codex_dir(app: AppHandle) -> Result<(), String> {
-    let dir = codex::home().ok_or("no home folder")?;
+fn open_platform_dir(app: AppHandle, platform: String) -> Result<(), String> {
+    let dir = platforms::folder(&platform).ok_or("no home folder")?;
     app.opener()
         .open_path(dir.to_string_lossy(), None::<&str>)
         .map_err(|error| error.to_string())
@@ -264,7 +272,7 @@ fn watch_data(app: &AppHandle) -> Option<RecommendedWatcher> {
         }
         for path in &event.paths {
             if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                if FILES.contains(&name) {
+                if is_data_file(name) {
                     let _ = handle.emit("data-changed", name);
                 }
             }
@@ -310,10 +318,10 @@ pub fn run() {
             open_data_dir,
             show_main,
             set_labels,
-            codex_info,
-            codex_skills,
-            codex_apply,
-            open_codex_dir
+            platform_info,
+            platform_skills,
+            platform_apply,
+            open_platform_dir
         ])
         .setup(|app| {
             build_tray(app)?;
@@ -345,5 +353,15 @@ mod tests {
         // Larger than any frame: the largest.
         assert_eq!(side(512), 256);
         assert_eq!(ico_frame(b"not an icon", 16), None);
+    }
+
+    #[test]
+    fn only_the_data_folders_own_files_are_touched() {
+        for name in ["library.json", "client.json", "codex.json", "codex-skills.json", "hermes.json", "openclaw-skills.json"] {
+            assert!(is_data_file(name), "{name}");
+        }
+        for name in ["codex.json.tmp", "other.json", "hermes-skills.jsonx", "../library.json", "codex", "opencode-other.json"] {
+            assert!(!is_data_file(name), "{name}");
+        }
     }
 }
